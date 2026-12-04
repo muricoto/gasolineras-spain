@@ -20,7 +20,7 @@ Geoportal de Hidrocarburos / **Precios de carburantes en las gasolineras españo
 
 | Concepto | Valor |
 |---|---|
-| Endpoint oficial | `https://sedeaplicaciones.minetur.gob.es/ServiciosRESTCarburantes/PreciosCarburantes/EstacionesTerrestres/` |
+| Endpoint oficial | `https://energia.serviciosmin.gob.es/ServiciosRESTCarburantes/PreciosCarburantes/EstacionesTerrestres/` |
 | Catálogo de provincias | `.../PreciosCarburantes/Listados/Provincias/` (usado para verificar el mapeo `IDCCAA → nombre`) |
 | Catálogo de productos | `.../PreciosCarburantes/Listados/ProductosPetroliferos/` |
 | Formato | JSON: `{ Fecha, ListaEESSPrecio[], Nota, ResultadoConsulta }` |
@@ -31,11 +31,11 @@ Geoportal de Hidrocarburos / **Precios de carburantes en las gasolineras españo
 | Horario | `Horario` (ej. `"L-D: 07:00-22:00"`, `"24H"`); se interpreta en `src/utils/schedule.ts` |
 | Actualización | Campo `Fecha` del feed (ej. `"27/09/2026 14:06:30"`); el Ministerio actualiza varias veces al día |
 
-> **CORS:** el dominio del MITECO no envía `Access-Control-Allow-Origin`, por lo que el navegador
-> bloquea su consumo directo. Este proyecto **no** hace trucos en cliente: incluye un pequeño
-> backend/proxy (`server/index.mjs`, Express) que descarga el feed, lo cachea en memoria
-> (TTL 15 min + `stale-while-revalidate`) y lo sirve al frontend en el mismo origen con gzip en
-> `GET /api/stations`.
+> **Proxy:** este proyecto **no** depende de que el navegador llame directamente al Ministerio.
+> Incluye un pequeño backend/proxy (`server/index.mjs`, Express) que descarga el feed, lo cachea
+> en memoria (TTL 15 min + `stale-while-revalidate`) y lo sirve al frontend en el mismo origen con
+> gzip en `GET /api/stations`. Así el frontend no queda expuesto a cambios de CORS del upstream ni
+> descarga 12 MB en cada visita.
 
 ## Requisitos
 
@@ -69,7 +69,7 @@ npm start        # Express sirve /api/* + el frontend estático (dist/)
 Ver `.env.example`:
 
 ```env
-MITECO_API_URL=https://sedeaplicaciones.minetur.gob.es/ServiciosRESTCarburantes/PreciosCarburantes
+MITECO_API_URL=https://energia.serviciosmin.gob.es/ServiciosRESTCarburantes/PreciosCarburantes
 PORT=3001
 CACHE_TTL_MS=900000
 ```

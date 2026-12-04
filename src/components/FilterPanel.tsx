@@ -134,7 +134,7 @@ export function FilterPanel({ filters, patch, facets, location, resultCount, pen
             <option value="price-asc">Precio: menor a mayor</option>
             <option value="price-desc">Precio: mayor a menor</option>
             <option value="distance" disabled={!location}>
-              Distancia{location ? '' : ' (activa tu ubicación)'}
+              Distancia (aprox.){location ? '' : ' (activa tu ubicación)'}
             </option>
             <option value="name">Nombre (A–Z)</option>
           </select>
@@ -165,8 +165,8 @@ export function FilterPanel({ filters, patch, facets, location, resultCount, pen
 
         {location && (
           <fieldset className="field field-radius">
-            <legend>Distancia</legend>
-            <div className="radio-row" role="group" aria-label="Radio de distancia">
+            <legend>Distancia (aprox.)</legend>
+            <div className="radio-row" role="group" aria-label="Radio de distancia aproximada">
               {RADIUS_OPTIONS.map((o) => (
                 <button
                   key={o.label}

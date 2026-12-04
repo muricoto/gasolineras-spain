@@ -200,14 +200,6 @@ export function HomePage({ theme, onToggleTheme }: Props) {
     if (found) setSelected(found);
   }, [stations, selected]);
 
-  // Si el usuario ordena por distancia sin ubicación, se pide con el cambio.
-  useEffect(() => {
-    if (filters.sort === 'distance' && !geo.location && geo.status === 'idle') {
-      geo.request();
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [filters.sort]);
-
   // Cambios manuales de territorio desde el panel o favoritas: sueltan la
   // ubicación (combustible, orden, precio y radio son refinados y la conservan).
   const clearLocation = geo.clear;

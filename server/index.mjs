@@ -3,10 +3,10 @@
  *
  * Por qué existe este servidor:
  * el endpoint oficial del MITECO
- * (https://sedeaplicaciones.minetur.gob.es/ServiciosRESTCarburantes/...)
- * NO envía cabeceras CORS (`Access-Control-Allow-Origin`), por lo que los
- * navegadores bloquean su consumo directo desde el frontend. Este proxy hace
- * la petición en servidor y sirve la respuesta al frontend en el mismo origen.
+ * (https://energia.serviciosmin.gob.es/ServiciosRESTCarburantes/...)
+ * se descarga desde servidor y se cachea. Así el frontend no depende de las
+ * cabeceras CORS del Ministerio ni de que cada visitante descargue el feed
+ * completo: este proxy sirve la respuesta ya preparada en el mismo origen.
  *
  * Modelo de caché (optimizado para Northflank Free: 256 MB RAM, 0.1 vCPU):
  * al refrescar (una vez cada TTL), se descarga el feed (~12 MB) y se guarda
@@ -42,7 +42,7 @@ const ROOT = path.resolve(__dirname, '..');
 
 const MITECO_BASE =
   process.env.MITECO_API_URL ??
-  'https://sedeaplicaciones.minetur.gob.es/ServiciosRESTCarburantes/PreciosCarburantes';
+  'https://energia.serviciosmin.gob.es/ServiciosRESTCarburantes/PreciosCarburantes';
 const PORT = Number(process.env.PORT ?? 3001);
 const TTL_MS = Number(process.env.CACHE_TTL_MS ?? 15 * 60 * 1000);
 /** Timeout total de la descarga del feed (conexión + lectura). */
