@@ -25,8 +25,13 @@
  *   GET /api/health    → { ok, cache, memory, ... }
  *
  * Env:
- *   MITECO_API_URL (base), PORT, CACHE_TTL_MS,
- *   MITECO_TIMEOUT_MS (timeout de la descarga, 30 s), REVALIDATE_CHECK_MS.
+ *   MITECO_API_URL (base principal), PORT, CACHE_TTL_MS,
+ *   MITECO_TIMEOUT_MS (timeout de la descarga, 30 s), REVALIDATE_CHECK_MS,
+ *   MITECO_RETRY_COOLDOWN_MS (espera tras un fallo antes de reintentar, 3 min).
+ *
+ * Resiliencia de upstream: si un host del MITECO falla o devuelve la lista
+ * vacía (200 con ListaEESSPrecio: []), se prueba el siguiente host sin tocar
+ * la caché anterior (una respuesta vacía NUNCA sustituye datos buenos).
  */
 import express from 'express';
 import cors from 'cors';
@@ -40,15 +45,31 @@ import { fileURLToPath } from 'node:url';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, '..');
 
-const MITECO_BASE =
-  process.env.MITECO_API_URL ??
-  'https://energia.serviciosmin.gob.es/ServiciosRESTCarburantes/PreciosCarburantes';
+/**
+ * Hosts del MITECO por orden: el de `MITECO_API_URL` si está configurado y,
+ * después, el nuevo (energia...) y el antiguo (sedeaplicaciones...). Si uno
+ * falla o devuelve la lista vacía se pasa al siguiente.
+ */
+const MITECO_BASES = [
+  ...new Set(
+    [
+      process.env.MITECO_API_URL,
+      'https://energia.serviciosmin.gob.es/ServiciosRESTCarburantes/PreciosCarburantes',
+      'https://sedeaplicaciones.minetur.gob.es/ServiciosRESTCarburantes/PreciosCarburantes',
+    ]
+      .filter(Boolean)
+      .map((b) => b.replace(/\/+$/, '')),
+  ),
+];
+const MITECO_BASE = MITECO_BASES[0];
 const PORT = Number(process.env.PORT ?? 3001);
 const TTL_MS = Number(process.env.CACHE_TTL_MS ?? 15 * 60 * 1000);
 /** Timeout total de la descarga del feed (conexión + lectura). */
 const FETCH_TIMEOUT_MS = Number(process.env.MITECO_TIMEOUT_MS ?? 30 * 1000);
 /** Cadencia de comprobación de revalidación programada. */
 const REVALIDATE_CHECK_MS = Number(process.env.REVALIDATE_CHECK_MS ?? 60 * 1000);
+/** Tras un fallo completo, no se reintenta hasta pasado este intervalo. */
+const RETRY_COOLDOWN_MS = Number(process.env.MITECO_RETRY_COOLDOWN_MS ?? 3 * 60 * 1000);
 
 /**
  * Texto exacto del `warning` en la respuesta caducada (contrato del frontend:
@@ -100,6 +121,9 @@ const cache = {
   fetchedAt: 0,
   /** Promesa de revalidación en curso (evita descargas simultáneas). */
   inflight: null,
+  /** Último intento de descarga (ms epoch) y último fallo completo. */
+  lastAttemptAt: 0,
+  lastFailureAt: 0,
 };
 
 /* ------------------------------------------------------------------ */
@@ -112,8 +136,8 @@ const cache = {
  * (AbortSignal.timeout cancela conexión y lectura) para que nunca quede una
  * promesa bloqueada indefinidamente.
  */
-async function fetchFeed() {
-  const url = `${MITECO_BASE}/EstacionesTerrestres/`;
+async function fetchFeed(base = MITECO_BASE) {
+  const url = `${base}/EstacionesTerrestres/`;
   let res;
   try {
     res = await fetch(url, {
@@ -330,67 +354,84 @@ function envelopeHead(base, stale) {
 }
 
 /**
- * Descarga, prepara y sobreescribe la caché. Nunca toca los campos actuales
- * hasta que TODAS las piezas nuevas están listas: si algo falla, la caché
- * anterior sigue intacta (se sigue sirviendo stale según la ruta).
+ * Valida y prepara los bytes de un feed (camino rápido o parse completo).
+ * Una lista vacía es un FALLO del upstream, no un feed válido: el host nuevo
+ * del MITECO ha llegado a responder 200 con `ListaEESSPrecio: []`, y aceptar
+ * eso sobrescribía la caché buena con 0 estaciones.
  */
-async function updateCache() {
-  const src = await fetchFeed();
-
-  let arrayBuf;
-  let count;
-  let fecha;
-  let fast;
-
+function prepareFeed(src) {
   const scan = scanFeedFast(src);
   if (scan) {
-    arrayBuf = scan.arrayBuf;
-    count = scan.count;
-    fecha = scan.fecha;
-    fast = true;
-  } else {
-    console.warn('[proxy] formato del feed no reconocido por el camino rápido; usando parse completo');
-    // Camino de compatibilidad: exactamente la validación y la serialización
-    // del backend original (produce bytes idénticos).
-    const json = JSON.parse(src.toString('utf8'));
-    if (!json || !Array.isArray(json.ListaEESSPrecio)) {
-      throw new Error('Respuesta inesperada del MITECO (sin ListaEESSPrecio)');
-    }
-    arrayBuf = Buffer.from(JSON.stringify(json.ListaEESSPrecio), 'utf8');
-    count = json.ListaEESSPrecio.length;
-    fecha = json.Fecha ?? null;
+    return { arrayBuf: scan.arrayBuf, count: scan.count, fecha: scan.fecha, fast: true };
   }
-
-  // Los bytes descargados ya no se necesitan: liberarlos antes del gzip.
-  void src;
-
-  const fetchedAt = Date.now();
-  const base = { fecha, count, updatedAt: new Date(fetchedAt).toISOString() };
-  const headFresh = envelopeHead(base, false);
-  const headStale = envelopeHead(base, true);
-  const gzFresh = await gzipPieces([headFresh, arrayBuf, '}']);
-  const gzStale = await gzipPieces([headStale, arrayBuf, '}']);
-
-  // Sustitución de la caché: los Buffers precedentes dejan de estar
-  // referenciados y quedan liberados para el GC (ninguna copia diluida).
-  cache.arrayBuf = arrayBuf;
-  cache.headFresh = headFresh;
-  cache.headStale = headStale;
-  cache.gzFresh = gzFresh;
-  cache.gzStale = gzStale;
-  cache.etagFresh = makeEtag(gzFresh);
-  cache.etagStale = makeEtag(gzStale);
-  cache.fecha = fecha;
-  cache.count = count;
-  cache.fetchedAt = fetchedAt;
-
+  console.warn('[proxy] formato del feed no reconocido por el camino rápido; usando parse completo');
+  // Camino de compatibilidad: exactamente la validación y la serialización
+  // del backend original (produce bytes idénticos).
+  const json = JSON.parse(src.toString('utf8'));
+  if (!json || !Array.isArray(json.ListaEESSPrecio)) {
+    throw new Error('Respuesta inesperada del MITECO (sin ListaEESSPrecio)');
+  }
+  if (json.ListaEESSPrecio.length === 0) {
+    throw new Error('Respuesta vacía del MITECO (0 estaciones)');
+  }
   return {
-    count,
-    fecha,
-    fast,
-    gzBytes: gzFresh.length,
-    arrayBytes: arrayBuf.length,
+    arrayBuf: Buffer.from(JSON.stringify(json.ListaEESSPrecio), 'utf8'),
+    count: json.ListaEESSPrecio.length,
+    fecha: json.Fecha ?? null,
+    fast: false,
   };
+}
+
+/**
+ * Descarga, prepara y sobreescribe la caché probando los hosts de
+ * MITECO_BASES en orden. Nunca toca los campos actuales hasta que TODAS las
+ * piezas nuevas están listas: si algo falla, la caché anterior sigue intacta
+ * (se sigue sirviendo stale según la ruta).
+ */
+async function updateCache() {
+  const errors = [];
+  for (const base of MITECO_BASES) {
+    let prepared;
+    try {
+      prepared = prepareFeed(await fetchFeed(base));
+    } catch (err) {
+      errors.push(`${base}: ${err.message}`);
+      continue;
+    }
+
+    const { arrayBuf, count, fecha, fast } = prepared;
+
+    // Los bytes descargados ya no se necesitan: liberarlos antes del gzip.
+    const fetchedAt = Date.now();
+    const envelope = { fecha, count, updatedAt: new Date(fetchedAt).toISOString() };
+    const headFresh = envelopeHead(envelope, false);
+    const headStale = envelopeHead(envelope, true);
+    const gzFresh = await gzipPieces([headFresh, arrayBuf, '}']);
+    const gzStale = await gzipPieces([headStale, arrayBuf, '}']);
+
+    // Sustitución de la caché: los Buffers precedentes dejan de estar
+    // referenciados y quedan liberados para el GC (ninguna copia diluida).
+    cache.arrayBuf = arrayBuf;
+    cache.headFresh = headFresh;
+    cache.headStale = headStale;
+    cache.gzFresh = gzFresh;
+    cache.gzStale = gzStale;
+    cache.etagFresh = makeEtag(gzFresh);
+    cache.etagStale = makeEtag(gzStale);
+    cache.fecha = fecha;
+    cache.count = count;
+    cache.fetchedAt = fetchedAt;
+
+    return {
+      count,
+      fecha,
+      fast,
+      base,
+      gzBytes: gzFresh.length,
+      arrayBytes: arrayBuf.length,
+    };
+  }
+  throw new Error(`MITECO no disponible en ningún host (${errors.join(' | ')})`);
 }
 
 /**
@@ -401,8 +442,14 @@ async function updateCache() {
 function refreshCache(opts = {}) {
   const { attempts = 1, backoffMs = 2000 } = opts;
   if (cache.inflight) return cache.inflight;
+  // Tras un fallo completo se espera RETRY_COOLDOWN_MS: sin esto, cada
+  // petición (o el temporizador cada minuto) martillearía al MITECO caído.
+  if (cache.lastFailureAt && Date.now() - cache.lastFailureAt < RETRY_COOLDOWN_MS) {
+    return Promise.reject(new Error('MITECO no disponible (reintento aplazado)'));
+  }
   const run = (async () => {
     let lastErr;
+    cache.lastAttemptAt = Date.now();
     for (let attempt = 1; attempt <= attempts; attempt++) {
       if (attempt > 1) {
         await new Promise((r) => setTimeout(r, backoffMs * 2 ** (attempt - 2)));
@@ -416,6 +463,7 @@ function refreshCache(opts = {}) {
         }
       }
     }
+    cache.lastFailureAt = Date.now();
     throw lastErr;
   })();
   const wrapped = run.finally(() => {
@@ -434,7 +482,9 @@ function refreshCache(opts = {}) {
 const revalidationTimer = setInterval(() => {
   if (cache.inflight) return;
   // Sin datos (precarga fallida al arrancar) también se reintenta.
-  const due = cache.arrayBuf === null || Date.now() - cache.fetchedAt >= TTL_MS;
+  const due =
+    (cache.arrayBuf === null || Date.now() - cache.fetchedAt >= TTL_MS) &&
+    Date.now() - cache.lastAttemptAt >= RETRY_COOLDOWN_MS;
   if (!due) return;
   refreshCache({ attempts: 2, backoffMs: 2000 }).catch((err) => {
     console.error('[proxy] revalidación programada fallida:', err.message);
@@ -515,6 +565,7 @@ app.get('/api/health', (_req, res) => {
     ok: true,
     service: 'fuel-espana-proxy',
     mitecoBase: MITECO_BASE,
+    mitecoBases: MITECO_BASES,
     node: process.version,
     uptimeSeconds: Math.round(process.uptime()),
     memory: {
@@ -591,11 +642,11 @@ if (fs.existsSync(distDir)) {
 
 app.listen(PORT, () => {
   console.log(`[proxy] escuchando en http://localhost:${PORT}`);
-  console.log(`[proxy] MITECO base: ${MITECO_BASE} (timeout ${Math.round(FETCH_TIMEOUT_MS / 1000)} s)`);
+  console.log(`[proxy] MITECO bases: ${MITECO_BASES.join(' -> ')} (timeout ${Math.round(FETCH_TIMEOUT_MS / 1000)} s, cooldown reintento ${Math.round(RETRY_COOLDOWN_MS / 1000)} s)`);
   // Precalienta la caché al arrancar para que la primera visita sea rápida.
   refreshCache()
     .then((json) =>
-      console.log(`[proxy] caché inicial: ${json.count} estaciones, gzip ${json.gzBytes} B (${json.arrayBytes} B sin comprimir, modo ${json.fast ? 'rápido' : 'compatibilidad'})`),
+      console.log(`[proxy] caché inicial: ${json.count} estaciones desde ${json.base}, gzip ${json.gzBytes} B (${json.arrayBytes} B sin comprimir, modo ${json.fast ? 'rápido' : 'compatibilidad'})`),
     )
     .catch((err) => console.error('[proxy] precarga fallida (se reintentará bajo demanda):', err.message));
 });

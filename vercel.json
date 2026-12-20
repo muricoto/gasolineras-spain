@@ -14,5 +14,11 @@
       "permanent": true
     }
   ],
-  "rewrites": [{ "source": "/", "destination": "/index.html" }]
+  "rewrites": [
+    {
+      "source": "/api/:path*",
+      "destination": "https://site--gasolineras-spain--p6kx65x2kfh6.code.run/api/:path*"
+    },
+    { "source": "/", "destination": "/index.html" }
+  ]
 }

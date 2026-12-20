@@ -16,7 +16,7 @@ Frontend React 19 + TypeScript + Vite + proxy Express hacia MITECO (precios de c
 
 - El navegador no puede llamar a MITECO directamente (sin cabeceras CORS). Flujo: `MITECO → server/index.mjs (caché) → GET /api/stations → src/services/fuelStationsService.ts → hooks/useFuelStations.ts (TanStack Query) → pages/HomePage.tsx → components/`.
 - Dev: Vite proxea `/api/*` → `http://localhost:3001` (`vite.config.ts`). Prod: Express sirve el estático `dist/` con fallback SPA.
-- Caché del servidor: en memoria, TTL 15 min (`CACHE_TTL_MS`), stale-while-revalidate con una sola petición inflight; precarga al arrancar. Endpoints: `GET /api/stations` (`{ fecha, count, updatedAt, stale, stations }`), `GET /api/health`.
+- Caché del servidor: en memoria, TTL 15 min (`CACHE_TTL_MS`), stale-while-revalidate con una sola petición inflight; precarga al arrancar. Si un host del MITECO falla o devuelve la lista vacía (`ListaEESSPrecio: []`, 200) se prueba el siguiente (nuevo → antiguo) sin tocar la caché; tras un fallo completo se espera `MITECO_RETRY_COOLDOWN_MS` (def. 3 min) antes de reintentar. Endpoints: `GET /api/stations` (`{ fecha, count, updatedAt, stale, stations }`), `GET /api/health`.
 - Regla de datos: los componentes nunca hacen `fetch` directo; añadir acceso vía `src/services/` + hooks. Config de query en `hooks/useFuelStations.ts` (staleTime 10 min, refetch 15 min, retry 2, mantiene datos previos).
 - Env (`PORT`, `MITECO_API_URL`, `CACHE_TTL_MS` — ver `.env.example`): se leen con `process.env` en `server/`, sin secretos.
 - Entradas: `src/main.tsx`, `src/App.tsx`, `pages/HomePage.tsx`; el mapa es chunk `React.lazy`. Nombres de CCAA: `src/data/territory.ts`; catálogo de combustibles: `src/data/fuels.ts`.
