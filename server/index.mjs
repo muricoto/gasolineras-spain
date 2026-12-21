@@ -32,6 +32,14 @@
  * Resiliencia de upstream: si un host del MITECO falla o devuelve la lista
  * vacía (200 con ListaEESSPrecio: []), se prueba el siguiente host sin tocar
  * la caché anterior (una respuesta vacía NUNCA sustituye datos buenos).
+ *
+ * Blindaje (v2): la validación de un feed útil se aplica en DOS sitios
+ * (prepareFeed y justo antes de escribir la caché en updateCache) con una
+ * función única (assertUsableFeed): mínimo absoluto de estaciones, mínimo
+ * relativo frente a la caché actual y fecha (Fecha) nunca anterior a la que
+ * ya se sirve. Además el último feed bueno se persiste en disco
+ * (CACHE_FILE) y hay una semilla versionada (server/seed-cache.gz) para que
+ * un primer arranque en plena caída del MITECO sirva datos en vez de 502.
  */
 import express from 'express';
 import cors from 'cors';
@@ -70,6 +78,22 @@ const FETCH_TIMEOUT_MS = Number(process.env.MITECO_TIMEOUT_MS ?? 30 * 1000);
 const REVALIDATE_CHECK_MS = Number(process.env.REVALIDATE_CHECK_MS ?? 60 * 1000);
 /** Tras un fallo completo, no se reintenta hasta pasado este intervalo. */
 const RETRY_COOLDOWN_MS = Number(process.env.MITECO_RETRY_COOLDOWN_MS ?? 3 * 60 * 1000);
+/** Marcador de build para verificar despliegues desde /api/health. */
+const BUILD = 'resilient-v2';
+/**
+ * Un feed válido de España nunca baja de ~11.000 estaciones: por debajo de
+ * este mínimo absoluto es un feed sospechoso (vacío, parcial o truncado) y
+ * jamás debe sustituir a la caché buena.
+ */
+const MIN_STATIONS = Number(process.env.MITECO_MIN_STATIONS ?? 1000);
+/** Con caché previa, el feed nuevo debe traer al menos esta fracción. */
+const MIN_COUNT_RATIO = 0.5;
+/** Último feed bueno persistido en disco (sobrevive reinicios del proceso). */
+const CACHE_FILE =
+  process.env.CACHE_FILE ?? path.join(ROOT, '.cache', 'stations-cache.bin');
+/** Copia semilla versionada (gzip): red de seguridad en un primer arranque. */
+const SEED_FILE = process.env.SEED_FILE ?? path.join(__dirname, 'seed-cache.gz');
+/** Cuando se sirve la semilla/disco se fuerza revalidación inmediata. */
 
 /**
  * Texto exacto del `warning` en la respuesta caducada (contrato del frontend:
@@ -124,6 +148,12 @@ const cache = {
   /** Último intento de descarga (ms epoch) y último fallo completo. */
   lastAttemptAt: 0,
   lastFailureAt: 0,
+  /** Mensaje del último fallo completo y racha de fallos (diagnóstico). */
+  lastError: null,
+  consecutiveFailures: 0,
+  /** Origen de los datos actuales: 'upstream' | 'disk' | 'seed' | null. */
+  source: null,
+  count: 0,
 };
 
 /* ------------------------------------------------------------------ */
@@ -354,6 +384,57 @@ function envelopeHead(base, stale) {
 }
 
 /**
+ * Tupla comparable de la `Fecha` del MITECO ("27/09/2026 14:06:30", hora
+ * peninsular) para detectar retrocesos: null si no se puede interpretar.
+ * Comparar por componentes de hora local basta para ordenar feeds
+ * publicados con horas de diferencia (el caso de un rollback/truncado).
+ */
+function fechaTuple(fecha) {
+  if (!fecha) return null;
+  const m = /^(\d{2})\/(\d{2})\/(\d{4})[ ](\d{2}):(\d{2})(?::(\d{2}))?/.exec(String(fecha).trim());
+  if (!m) return null;
+  return [Number(m[3]), Number(m[2]), Number(m[1]), Number(m[4]), Number(m[5]), Number(m[6] ?? 0)];
+}
+
+function tupleLess(a, b) {
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) return a[i] < b[i];
+  }
+  return false;
+}
+
+/**
+ * Único criterio de "feed utilizable", aplicado a AMBOS caminos (rápido y
+ * parse completo) y repetido en updateCache justo antes de escribir la
+ * caché: aunque un camino futuro olvide validar, el punto de escritura no
+ * acepta nunca un feed vacío/parcial/retrocedido. Lanza si no es usable.
+ */
+function assertUsableFeed({ count, fecha }) {
+  if (!Number.isFinite(count) || count < MIN_STATIONS) {
+    throw new Error(
+      `Respuesta del MITECO con solo ${count ?? 0} estaciones (mínimo ${MIN_STATIONS}): feed sospechoso, se conserva la caché`,
+    );
+  }
+  if (cache.count && count < cache.count * MIN_COUNT_RATIO) {
+    throw new Error(
+      `Respuesta del MITECO con ${count} estaciones frente a ${cache.count} en caché: feed parcial, se conserva la caché`,
+    );
+  }
+  if (cache.fecha) {
+    const nueva = fechaTuple(fecha);
+    const actual = fechaTuple(cache.fecha);
+    if (!nueva) {
+      throw new Error('Respuesta del MITECO sin fecha interpretable: se conserva la caché');
+    }
+    if (actual && tupleLess(nueva, actual)) {
+      throw new Error(
+        `Respuesta del MITECO con fecha anterior (${fecha} < ${cache.fecha}): se conserva la caché`,
+      );
+    }
+  }
+}
+
+/**
  * Valida y prepara los bytes de un feed (camino rápido o parse completo).
  * Una lista vacía es un FALLO del upstream, no un feed válido: el host nuevo
  * del MITECO ha llegado a responder 200 con `ListaEESSPrecio: []`, y aceptar
@@ -362,6 +443,7 @@ function envelopeHead(base, stale) {
 function prepareFeed(src) {
   const scan = scanFeedFast(src);
   if (scan) {
+    assertUsableFeed(scan);
     return { arrayBuf: scan.arrayBuf, count: scan.count, fecha: scan.fecha, fast: true };
   }
   console.warn('[proxy] formato del feed no reconocido por el camino rápido; usando parse completo');
@@ -374,12 +456,117 @@ function prepareFeed(src) {
   if (json.ListaEESSPrecio.length === 0) {
     throw new Error('Respuesta vacía del MITECO (0 estaciones)');
   }
-  return {
+  const prepared = {
     arrayBuf: Buffer.from(JSON.stringify(json.ListaEESSPrecio), 'utf8'),
     count: json.ListaEESSPrecio.length,
     fecha: json.Fecha ?? null,
     fast: false,
   };
+  assertUsableFeed(prepared);
+  return prepared;
+}
+
+/* ------------------------------------------------------------------ */
+/* Persistencia en disco + semilla                                      */
+/*                                                                      */
+/* Formato de un único fichero: línea de metadatos JSON                 */
+/* ({fecha,count,fetchedAt}) + '\n' + bytes del array de estaciones.    */
+/* El mismo formato sirve para CACHE_FILE (runtime) y para la semilla   */
+/* gzip versionada en el repo (server/seed-cache.gz).                    */
+/* ------------------------------------------------------------------ */
+
+function cacheFileBytes(meta, arrayBuf) {
+  return Buffer.concat([Buffer.from(`${JSON.stringify(meta)}\n`, 'utf8'), arrayBuf]);
+}
+
+let diskWarned = false;
+/** Persiste la caché recién instalada. Nunca lanza: un FS de solo lectura
+ * (o lleno) no debe tumbar un refresco bueno; la RAM sigue sirviendo. */
+async function persistCache(meta) {
+  try {
+    await fs.promises.mkdir(path.dirname(CACHE_FILE), { recursive: true });
+    const tmp = `${CACHE_FILE}.tmp`;
+    await fs.promises.writeFile(tmp, cacheFileBytes(meta, cache.arrayBuf));
+    await fs.promises.rename(tmp, CACHE_FILE);
+  } catch (err) {
+    if (!diskWarned) {
+      diskWarned = true;
+      console.error('[proxy] no se pudo persistir la caché en disco (se repite en silencio):', err.message);
+    }
+  }
+}
+
+/**
+ * Instala los bytes de un fichero persistido/semilla COMO caché inicial.
+ * Solo si la caché está vacía (una descarga buena ya en curso siempre gana)
+ * y solo si los metadatos superan el mínimo de estaciones: un fichero
+ * corrupto o vacío se ignora y se sigue con la precarga normal.
+ */
+async function installCacheBytes(bytes, source) {
+  if (cache.arrayBuf !== null) return false;
+  const nl = bytes.indexOf(0x0a);
+  if (nl <= 0) return false;
+  let meta;
+  try {
+    meta = JSON.parse(bytes.subarray(0, nl).toString('utf8'));
+  } catch {
+    return false;
+  }
+  const arrayBuf = Buffer.from(bytes.subarray(nl + 1));
+  if (!meta || !Number.isFinite(meta.count) || meta.count < MIN_STATIONS) return false;
+  if (arrayBuf.length < 2 || arrayBuf[0] !== 0x5b || arrayBuf[arrayBuf.length - 1] !== 0x5d) return false;
+
+  const fetchedAt = Number.isFinite(meta.fetchedAt) ? meta.fetchedAt : 0;
+  const envelope = {
+    fecha: meta.fecha ?? null,
+    count: meta.count,
+    updatedAt: new Date(fetchedAt || Date.now()).toISOString(),
+  };
+  const headFresh = envelopeHead(envelope, false);
+  const headStale = envelopeHead(envelope, true);
+  const gzFresh = await gzipPieces([headFresh, arrayBuf, '}']);
+  const gzStale = await gzipPieces([headStale, arrayBuf, '}']);
+  if (cache.arrayBuf !== null) return false; // llegó una descarga buena entretanto
+
+  cache.arrayBuf = arrayBuf;
+  cache.headFresh = headFresh;
+  cache.headStale = headStale;
+  cache.gzFresh = gzFresh;
+  cache.gzStale = gzStale;
+  cache.etagFresh = makeEtag(gzFresh);
+  cache.etagStale = makeEtag(gzStale);
+  cache.fecha = envelope.fecha;
+  cache.count = meta.count;
+  cache.fetchedAt = fetchedAt;
+  cache.source = source;
+  return true;
+}
+
+/**
+ * Al arrancar: primero el disco (último feed bueno que el propio servidor
+ * descargó), después la semilla versionada. Así, aunque el MITECO esté
+ * caído/vacío en el primer arranque, el servicio sirve datos (stale) en
+ * vez de 502 mientras revalida en segundo plano.
+ */
+async function loadPersistedCache() {
+  try {
+    const data = await fs.promises.readFile(CACHE_FILE);
+    if (await installCacheBytes(data, 'disk')) {
+      console.log(`[proxy] caché inicial desde disco: ${cache.count} estaciones (${cache.fecha ?? 'sin fecha'})`);
+      return;
+    }
+  } catch {
+    /* sin caché en disco: se prueba la semilla */
+  }
+  try {
+    const gz = await fs.promises.readFile(SEED_FILE);
+    const data = zlib.gunzipSync(gz);
+    if (await installCacheBytes(data, 'seed')) {
+      console.log(`[proxy] caché inicial desde semilla: ${cache.count} estaciones (${cache.fecha ?? 'sin fecha'})`);
+    }
+  } catch {
+    /* sin semilla legible: se depende solo de la precarga */
+  }
 }
 
 /**
@@ -401,6 +588,10 @@ async function updateCache() {
 
     const { arrayBuf, count, fecha, fast } = prepared;
 
+    // Última línea de defensa ANTES de escribir la caché: el mismo criterio
+    // único que en prepareFeed, aplicado en el punto de escritura.
+    assertUsableFeed(prepared);
+
     // Los bytes descargados ya no se necesitan: liberarlos antes del gzip.
     const fetchedAt = Date.now();
     const envelope = { fecha, count, updatedAt: new Date(fetchedAt).toISOString() };
@@ -421,6 +612,11 @@ async function updateCache() {
     cache.fecha = fecha;
     cache.count = count;
     cache.fetchedAt = fetchedAt;
+    cache.source = 'upstream';
+
+    // Persiste el feed bueno para sobrevivir reinicios (no bloquea: los
+    // errores de disco se registran una vez y la caché en RAM ya sirve).
+    persistCache({ fecha, count, fetchedAt });
 
     return {
       count,
@@ -444,7 +640,15 @@ function refreshCache(opts = {}) {
   if (cache.inflight) return cache.inflight;
   // Tras un fallo completo se espera RETRY_COOLDOWN_MS: sin esto, cada
   // petición (o el temporizador cada minuto) martillearía al MITECO caído.
-  if (cache.lastFailureAt && Date.now() - cache.lastFailureAt < RETRY_COOLDOWN_MS) {
+  // EXCEPCIÓN: sin ningún dato que servir, un intento real vale más que el
+  // enfriamiento (artificialmente corto además si la precarga falló hace
+  // segundos): se intenta igualmente y la deduplicación `inflight` evita
+  // descargas simultáneas.
+  if (
+    cache.arrayBuf !== null &&
+    cache.lastFailureAt &&
+    Date.now() - cache.lastFailureAt < RETRY_COOLDOWN_MS
+  ) {
     return Promise.reject(new Error('MITECO no disponible (reintento aplazado)'));
   }
   const run = (async () => {
@@ -455,7 +659,11 @@ function refreshCache(opts = {}) {
         await new Promise((r) => setTimeout(r, backoffMs * 2 ** (attempt - 2)));
       }
       try {
-        return await updateCache();
+        const result = await updateCache();
+        cache.lastFailureAt = 0;
+        cache.lastError = null;
+        cache.consecutiveFailures = 0;
+        return result;
       } catch (err) {
         lastErr = err;
         if (attempt < attempts) {
@@ -464,6 +672,8 @@ function refreshCache(opts = {}) {
       }
     }
     cache.lastFailureAt = Date.now();
+    cache.lastError = lastErr ? lastErr.message : 'error desconocido';
+    cache.consecutiveFailures++;
     throw lastErr;
   })();
   const wrapped = run.finally(() => {
@@ -539,7 +749,14 @@ function sendStations(req, res, mode /* 'HIT' | 'STALE' | 'MISS' */) {
   const bytes = head.length + cache.arrayBuf.length + 1; // + '{' final
 
   res.setHeader('X-Cache', mode);
-  res.setHeader('Cache-Control', mode === 'STALE' ? 'public, max-age=60' : 'public, max-age=300');
+  // stale-while-revalidate largo: la caché HTTP del navegador/proxy
+  // conserva la última copia buena horas si el origen falla después.
+  res.setHeader(
+    'Cache-Control',
+    mode === 'STALE'
+      ? 'public, max-age=60, stale-while-revalidate=86400'
+      : 'public, max-age=300, stale-while-revalidate=86400',
+  );
   res.setHeader('Content-Type', 'application/json');
   res.setHeader('Vary', 'Accept-Encoding');
   res.setHeader('ETag', etag);
@@ -564,9 +781,11 @@ app.get('/api/health', (_req, res) => {
   res.json({
     ok: true,
     service: 'fuel-espana-proxy',
+    build: BUILD,
     mitecoBase: MITECO_BASE,
     mitecoBases: MITECO_BASES,
     node: process.version,
+    startedAt: new Date(Date.now() - process.uptime() * 1000).toISOString(),
     uptimeSeconds: Math.round(process.uptime()),
     memory: {
       rssBytes: mem.rss,
@@ -577,12 +796,18 @@ app.get('/api/health', (_req, res) => {
     },
     cache: {
       hasData: cache.arrayBuf !== null,
+      source: cache.source,
       fetchedAt: cache.fetchedAt ? new Date(cache.fetchedAt).toISOString() : null,
       feedFecha: cache.fecha,
       ttlMs: TTL_MS,
       stationsCount: cache.count,
       stationsBytes: cache.arrayBuf ? cache.arrayBuf.length : null,
       gzipBytes: cache.gzFresh ? cache.gzFresh.length : null,
+      lastAttemptAt: cache.lastAttemptAt ? new Date(cache.lastAttemptAt).toISOString() : null,
+      lastFailureAt: cache.lastFailureAt ? new Date(cache.lastFailureAt).toISOString() : null,
+      lastError: cache.lastError,
+      consecutiveFailures: cache.consecutiveFailures,
+      refreshing: cache.inflight !== null,
     },
   });
 });
@@ -604,9 +829,11 @@ app.get('/api/stations', async (req, res) => {
     });
   } else {
     // 3) Sin caché → esperar a la descarga (con timeout del propio fetch).
+    //    Dos intentos con backoff: quien espera sin datos merece más que el
+    //    intento único de la precarga.
     mode = 'MISS';
     try {
-      await refreshCache();
+      await refreshCache({ attempts: 2, backoffMs: 2000 });
     } catch (err) {
       console.error('[proxy] MITECO no disponible:', err.message);
       return res.status(502).json({
@@ -640,11 +867,17 @@ if (fs.existsSync(distDir)) {
   });
 }
 
-app.listen(PORT, () => {
-  console.log(`[proxy] escuchando en http://localhost:${PORT}`);
+app.listen(PORT, async () => {
+  console.log(`[proxy] escuchando en http://localhost:${PORT} (build ${BUILD})`);
   console.log(`[proxy] MITECO bases: ${MITECO_BASES.join(' -> ')} (timeout ${Math.round(FETCH_TIMEOUT_MS / 1000)} s, cooldown reintento ${Math.round(RETRY_COOLDOWN_MS / 1000)} s)`);
-  // Precalienta la caché al arrancar para que la primera visita sea rápida.
-  refreshCache()
+  // 1) Restaura el último feed bueno (disco o semilla) ANTES de tocar la
+  //    red: si el MITECO está caído/vacío en el arranque, se sirve stale
+  //    en vez de 502. 2) Precarga con reintentos para que la primera
+  //    visita sea rápida cuando el upstream responda.
+  await loadPersistedCache().catch((err) =>
+    console.error('[proxy] no se pudo restaurar la caché persistida:', err.message),
+  );
+  refreshCache({ attempts: 3, backoffMs: 3000 })
     .then((json) =>
       console.log(`[proxy] caché inicial: ${json.count} estaciones desde ${json.base}, gzip ${json.gzBytes} B (${json.arrayBytes} B sin comprimir, modo ${json.fast ? 'rápido' : 'compatibilidad'})`),
     )

@@ -15,8 +15,8 @@ import { parseMitecoFecha } from '../utils/format';
  * El proxy cachea el feed del MITECO y evita el bloqueo CORS del navegador.
  */
 
-async function fetchJson<T>(url: string): Promise<T> {
-  const res = await fetch(url, { headers: { Accept: 'application/json' } });
+async function fetchJson<T>(url: string, signal?: AbortSignal): Promise<T> {
+  const res = await fetch(url, { headers: { Accept: 'application/json' }, signal });
   if (!res.ok) {
     let detail = '';
     try {
@@ -87,13 +87,38 @@ export function normalizeFuelStation(
   };
 }
 
-export async function fetchStations(): Promise<StationsResult> {
+/** Timeout total de la petición: el proxy en frío puede tardar, pero no
+ * debe dejar la pantalla en skeleton para siempre. */
+const FETCH_TIMEOUT_MS = 45_000;
+
+export async function fetchStations(externalSignal?: AbortSignal): Promise<StationsResult> {
   // En web es relativo (/api/stations, proxy Vite o mismo origen en prod).
   // En la APK de Capacitor hay que compilar con VITE_API_URL apuntando al
   // backend desplegado (p. ej. https://api.tudominio.es).
   const base = import.meta.env.VITE_API_URL ?? '';
-  const data = await fetchJson<StationsApiResponse>(`${base}/api/stations`);
-  const updatedAt = parseMitecoFecha(data.fecha, data.updatedAt);
-  const stations = data.stations.map((raw) => normalizeFuelStation(raw, updatedAt));
-  return { stations, updatedAt, stale: data.stale, warning: data.warning };
+  const controller = new AbortController();
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, FETCH_TIMEOUT_MS);
+  const onExternalAbort = () => controller.abort();
+  externalSignal?.addEventListener('abort', onExternalAbort, { once: true });
+  try {
+    const data = await fetchJson<StationsApiResponse>(
+      `${base}/api/stations`,
+      controller.signal,
+    );
+    const updatedAt = parseMitecoFecha(data.fecha, data.updatedAt);
+    const stations = data.stations.map((raw) => normalizeFuelStation(raw, updatedAt));
+    return { stations, updatedAt, stale: data.stale, warning: data.warning };
+  } catch (err) {
+    if (timedOut) {
+      throw new Error('La petición ha tardado demasiado en responder. Inténtalo de nuevo.');
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
+    externalSignal?.removeEventListener('abort', onExternalAbort);
+  }
 }

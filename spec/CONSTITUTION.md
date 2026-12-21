@@ -11,7 +11,9 @@ respetarla; si una tarea la contradice, se actualiza primero este archivo.
 - Los componentes **nunca** hacen `fetch` directo. Nuevo acceso a datos =
   función en `src/services/` + hook que la consuma.
 - TanStack Query: `staleTime` 10 min, `gcTime` 60 min, refetch 15 min solo con
-  pestaña visible, `retry` 2, se conservan datos previos si falla el refetch.
+  pestaña visible, `retry` 3 con backoff, se conservan datos previos si falla
+  el refetch. La última respuesta buena se persiste en IndexedDB
+  (`services/stationsPersistence.ts`) y se hidrata al arrancar sin datos.
 
 ## 2. Datos MITECO (no "corregir")
 
